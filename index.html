@@ -112,7 +112,7 @@ canvas { display: block; width: 100%; height: clamp(320px, 62vh, 640px); touch-a
   <header>
     <div>
       <h1>Optitex <span class="to">→</span> LightBurn</h1>
-      <p class="lede">Turns an Optitex pattern DXF (AAMA or ASTM export) into a DXF LightBurn cuts as it is: each piece's cut line, its notches cut in, its drill holes as small circles.</p>
+      <p class="lede">Turns an Optitex DXF or Illustrator (.ai) export into a DXF LightBurn cuts as it is: each piece's cut line, its notches cut in, its drill holes as small circles. (An Illustrator export has no notches or drill holes: export DXF, AAMA or ASTM, for those.)</p>
     </div>
     <div class="private">Converted in this browser. Nothing is uploaded.</div>
   </header>
@@ -121,11 +121,11 @@ canvas { display: block; width: 100%; height: clamp(320px, 62vh, 640px); touch-a
     <div class="col">
       <section>
         <p class="label">Pattern files</p>
-        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose Optitex DXF files">
-          <strong>Drop Optitex DXF files here</strong>
+        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose Optitex DXF or Illustrator (.ai) export files">
+          <strong>Drop Optitex DXF or Illustrator (.ai) export files here</strong>
           <span>or</span>
           <span class="btn" aria-hidden="true">Choose files…</span>
-          <input type="file" id="pick" accept=".dxf,.DXF" multiple hidden>
+          <input type="file" id="pick" accept=".dxf,.DXF,.ai,.AI" multiple hidden>
         </div>
       </section>
 
@@ -308,8 +308,107 @@ const OTL = (() => {
     return [full.map(p => apply(m, p)), closed];
   }
 
+  // --- reading an Optitex Illustrator export (.ai: "OptiCad Adobe Export", Illustrator 3/5 PostScript text) ---
+  // Its layers: CUT (each piece's cut line), SEW (its sew line), DRAW (grain and internal lines), all in PostScript
+  // points (1/72 inch: 0.3528 mm; the "Area" each piece is labelled with is its sew line's area at that scale) with y up,
+  // as the DXF. Each path names its piece (%AI3_Note). Optitex writes no notches, drill holes or mirror lines into it.
+  const AI_CURVE_MM = 0.05;                                         // (a curve made lines: within 0.05 mm of it)
+  const AI_NUM = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+  function isAi(text) {                // (an Illustrator 3-8 file: PostScript text with Illustrator's comments)
+    const head = text.slice(0, 6000);
+    return head.replace(/^\s+/, "").startsWith("%!PS-Adobe") && (head.includes("%AI5_") || head.includes("%AI3_") || head.includes("Adobe Illustrator"));
+  }
+  function aiBezier(p0, p1, p2, p3) {  // (as many even steps as keep each within AI_CURVE_MM of the curve)
+    const ax = p0[0] - 2 * p1[0] + p2[0], ay = p0[1] - 2 * p1[1] + p2[1];
+    const bx = p1[0] - 2 * p2[0] + p3[0], by = p1[1] - 2 * p2[1] + p3[1];
+    const dd = Math.max(Math.sqrt(ax * ax + ay * ay), Math.sqrt(bx * bx + by * by));
+    const n = Math.min(200, Math.max(1, Math.ceil(Math.sqrt(0.75 * dd / AI_CURVE_MM))));
+    const out = [];
+    for (let i = 1; i < n; i++) {
+      const t = i / n, u = 1 - t;
+      const a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
+      out.push([a * p0[0] + b * p1[0] + c * p2[0] + d * p3[0], a * p0[1] + b * p1[1] + c * p2[1] + d * p3[1]]);
+    }
+    out.push(p3);
+    return out;
+  }
+  function area(poly) {
+    const n = poly.length; let a = 0.0;
+    for (let i = 0; i < n; i++) a += poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1];
+    return Math.abs(a) / 2;
+  }
+  function readAi(text) {
+    const pieces = [], marks = [], cutLines = [], pieceGrp = [], pieceLayer = [], markGrp = [];
+    const names = [], groups = new Map(), areas = new Map(), sews = new Map();
+    const layers = [], closedOps = ["s", "f", "F", "b", "B", "n"];
+    let note = "", label = "", path = [], skip = 0;
+    const grp = () => { if (!groups.has(note)) { groups.set(note, names.length); names.push(note); } return groups.get(note); };
+    const inner = line => line.slice(line.indexOf("(") + 1, line.lastIndexOf(")")).trim();
+    for (const raw of text.split(/\r\n|\n|\r/)) {
+      const line = raw.trim();
+      if (line.startsWith("%")) {
+        if (["%%BeginProlog", "%%BeginSetup", "%%BeginResource", "%%BeginProcSet"].some(x => line.startsWith(x))) skip += 1;
+        else if (["%%EndProlog", "%%EndSetup", "%%EndResource", "%%EndProcSet"].some(x => line.startsWith(x))) skip = Math.max(0, skip - 1);
+        else if (line.startsWith("%AI3_Note:")) note = line.slice(10).trim();
+        continue;
+      }
+      const tok = line ? line.split(/\s+/) : [];
+      if (skip || !tok.length) continue;
+      const op = tok[tok.length - 1];
+      if (op === "Lb") layers.push("");
+      else if (op === "LB") { if (layers.length) layers.pop(); }
+      else if (op === "Ln" && line.includes("(") && line.includes(")")) { if (layers.length) layers[layers.length - 1] = inner(line); }
+      else if (op === "Tx" && line.includes("(") && line.includes(")")) {
+        const said = inner(line);
+        if (said.startsWith("Piece Name:")) label = said.slice(11).trim();
+        else if (said.startsWith("Area:") && label) {
+          const v = said.slice(5).split("sq.m").join("").trim();
+          if (AI_NUM.test(v)) areas.set(label, Number(v));
+        }
+      } else if (tok.slice(0, -1).every(t => AI_NUM.test(t))) {
+        const v = tok.slice(0, -1).map(t => Number(t) * 25.4 / 72);
+        const cur = path.length ? path[path.length - 1] : null;
+        if (op === "m" && v.length === 2) path = [[v[0], v[1]]];
+        else if ((op === "l" || op === "L") && v.length === 2 && cur !== null) path.push([v[0], v[1]]);
+        else if ((op === "c" || op === "C") && v.length === 6 && cur !== null) path.push(...aiBezier(cur, [v[0], v[1]], [v[2], v[3]], [v[4], v[5]]));
+        else if ((op === "v" || op === "V") && v.length === 4 && cur !== null) path.push(...aiBezier(cur, cur, [v[0], v[1]], [v[2], v[3]]));
+        else if ((op === "y" || op === "Y") && v.length === 4 && cur !== null) path.push(...aiBezier(cur, [v[0], v[1]], [v[2], v[3]], [v[2], v[3]]));
+        else if (["S", "s", "F", "f", "B", "b", "N", "n"].includes(op) && !v.length) {
+          let pts = [];
+          for (const p of path) if (!pts.length || dist(p, pts[pts.length - 1]) > 1e-9) pts.push(p);
+          let closed = closedOps.includes(op);
+          if (pts.length > 2 && dist(pts[0], pts[pts.length - 1]) < 1e-6) { pts = pts.slice(0, -1); closed = true; }
+          let layer = "";
+          for (let i = layers.length - 1; i >= 0; i--) if (layers[i]) { layer = layers[i]; break; }
+          layer = layer.toUpperCase();
+          if (layer === "CUT") {
+            if (closed && pts.length >= 3) { pieces.push(pts); pieceGrp.push(grp()); pieceLayer.push("1"); }
+            else if (pts.length >= 2) cutLines.push(closed ? pts.concat(pts.slice(0, 1)) : pts);
+          } else if (pts.length >= 2) {
+            marks.push(closed ? pts.concat(pts.slice(0, 1)) : pts); markGrp.push(grp());
+            if (layer === "SEW" && closed && pts.length >= 3) { if (!sews.has(note)) sews.set(note, []); sews.get(note).push(pts); }
+          }
+          path = [];
+        }
+      }
+    }
+    // (halves drawn on a fold, with no mirror line to unfold them by: their labelled area twice their sew line's)
+    const halves = [];
+    for (const n of pieceGrp) {
+      const nm = names[n], short = nm.replace(/_\d+$/, "");
+      if (areas.has(nm) && sews.has(nm) && !halves.includes(short)) {
+        const a = Math.max(...sews.get(nm).map(p => area(p))) / 1e6;
+        if (Math.abs(areas.get(nm) - 2 * a) < 0.05 * areas.get(nm)) halves.push(short);
+      }
+    }
+    return { units: 4, k: 1.0, pieces, notches: [], drills: [], marks, pieceGrp, pieceLayer, drillGrp: [], markGrp, folds: new Map(),
+             cut_lines: cutLines, ai: true, names, halves };
+  }
+
   // --- the pattern ---
   function readPattern(text) {
+    if (isAi(text)) return readAi(text);
+    if (text.startsWith("%PDF")) throw new Error("this .ai is a PDF (Illustrator 9 or later) - export it from Optitex again, or as DXF");
     const [header, blocks, ents] = entities(pairs(text));
     const code = Math.trunc(toFloat(header["$INSUNITS"] || 0, 0));
     const k = UNITS[code] !== undefined ? UNITS[code] : 1.0;
@@ -562,7 +661,7 @@ const OTL = (() => {
       cuts[n].push([i, t, f, way, depth, width]);
       made += 1;
     }
-    const outPieces = [], lines = [];
+    const outPieces = [], lines = (pat.cut_lines || []).map(p => p.slice());   // (an Illustrator file's open CUT paths)
     const half = s.notch === "v" ? s.v_width_mm / 2 / k : 0.0;
     pieces.forEach((poly, idx) => {
       let cs = cuts[idx];
@@ -609,9 +708,17 @@ const OTL = (() => {
   }
   function run(text, s) {
     const pat = readPattern(text);
+    if (!pat.pieces.length && pat.ai) throw new Error("no closed cut line on a CUT layer in this Illustrator file");
     if (!pat.pieces.length) throw new Error("no piece's cut line in it (layer 1) - export it from Optitex as DXF, AAMA or ASTM");
     const res = convert(pat, s);
-    const said = `${res.pieces.length} pieces` + (res.unfolded ? ` (${res.unfolded} unfolded)` : "") + `, ${res.made} notches cut`
+    if (pat.ai) {
+      const said = `${res.pieces.length} pieces` + (res.lines.length ? `, ${res.lines.length} cut lines` : "")
+        + (res.marks.length ? `, ${res.marks.length} marked lines` : "")
+        + " - Illustrator export: no notches (export DXF from Optitex for them)"
+        + (pat.halves.length ? `; halves, not unfolded (no fold line in it): ${pat.halves.join(", ")}` : "");
+      return { dxf: writeDxf(res, pat.units), said, res, pat };
+    }
+    const said =`${res.pieces.length} pieces` + (res.unfolded ? ` (${res.unfolded} unfolded)` : "") + `, ${res.made} notches cut`
       + (res.drills.length ? `, ${res.drills.length} drill holes` : "")
       + (res.marks.length ? `, ${res.marks.length} marked lines` : "")
       + (res.twins ? ` (${res.twins} sew-line notches left out)` : "");
@@ -748,7 +855,7 @@ if (typeof module !== "undefined") module.exports = OTL;
       const nm = document.createElement("div"); nm.className = "name"; nm.textContent = f.name;
       if (f.example) { const t = document.createElement("span"); t.className = "tag"; t.textContent = "Example"; nm.appendChild(t); }
       const btn = document.createElement("button"); btn.type = "button"; btn.className = "btn";
-      btn.textContent = zipMode ? "Download .zip" : "Download .dxf"; btn.disabled = !f.out;
+      btn.textContent = zipMode ? "Download .zip" : "Download .dxf"; btn.disabled = !f.out; btn.hidden = !f.out;
       btn.addEventListener("click", ev => { ev.stopPropagation(); offer([{ name: OTL.outName(f.name), data: f.out }], base(f.name) + " - LightBurn.zip"); });
       const said = document.createElement("div"); said.className = "said" + (f.err ? " err" : ""); said.textContent = f.err || f.said;
       el.append(nm, btn, said);
